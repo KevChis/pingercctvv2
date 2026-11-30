@@ -1,119 +1,170 @@
+#!/usr/bin/env python3
 # coding=utf-8
-import subprocess
-from subprocess import PIPE
-import sys
-import threading
-from queue import Queue
+"""Check CCTV camera reachability and write reports.
+
+Usage:
+    python main.py                 # check cameras listed in cams/cameras.txt
+    python main.py CDUcameras.txt  # check IPs listed in cams/CDUcameras.txt
+"""
+from __future__ import annotations
+
+import argparse
 import csv
-from datetime import date
+import logging
+import platform
+import subprocess
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+BASE_DIR = Path(__file__).resolve().parent
+CAM_DIR = BASE_DIR / "cams"
+DETAILS_FILE = CAM_DIR / "camdetails.csv"
+DEFAULT_LIST = "cameras.txt"
+MAX_WORKERS = 40
+PING_TIMEOUT_SECONDS = 3
+RETRIES = 1
+
+FIELDS = ("Camera Name", "Area", "IP Address", "Location")
 
 
-# If no camera text file is passed as an argument then all cameras are tested
-# See files in cam sub-folder for possible camera lists
-
-# queue is used for threading queue
-# broken_cameras holds a list of cameras not pingable
-queue = Queue()
-broken_cameras = []
-
-# checks if camera file was passed as argument, if not then all cameras are checked
-if len(sys.argv) > 1:
-    camlist = sys.argv[1]
-else:
-    camlist = 'cameras.txt'
-
-
-# function to ping camera
-def camera_ping(camera):
-    if subprocess.call(['ping', '-c', '1', camera], stdout=PIPE):
-        return False
-    else:
-        return True
+def load_camera_details(path: Path = DETAILS_FILE) -> list[dict[str, str]]:
+    """Load and validate camera records from the CSV."""
+    cameras: list[dict[str, str]] = []
+    with path.open(newline="", encoding="utf-8-sig") as handle:
+        reader = csv.reader(handle)
+        for line_number, row in enumerate(reader, start=1):
+            if not row or all(not cell.strip() for cell in row):
+                continue
+            if len(row) < 4:
+                logging.warning("Skipping incomplete CSV row %s: %s", line_number, row)
+                continue
+            record = dict(zip(FIELDS, (cell.strip() for cell in row[:4])))
+            if not record["IP Address"]:
+                logging.warning("Skipping row %s with no IP address", line_number)
+                continue
+            cameras.append(record)
+    return cameras
 
 
-# function to fill queue with cameras to be tested
-def fill_queue(camlist1):
-    with open(f'cams/{camlist1}', 'r') as cameralist:
-        for camera in cameralist:
-            queue.put(camera)
+def load_ip_filter(filename: str | None) -> set[str] | None:
+    """Return IPs in a camera list, or None to check every camera."""
+    if not filename:
+        return None
+    list_path = CAM_DIR / filename
+    if not list_path.is_file():
+        raise FileNotFoundError(f"Camera list not found: {list_path}")
+    with list_path.open(encoding="utf-8-sig") as handle:
+        return {line.strip() for line in handle if line.strip() and not line.strip().startswith("#")}
 
 
-def fill_camera_details():
-
-    with open('cams/camdetails.csv', 'r') as csv_file:
-        all_cameras_cctv = []
-        reader = csv.reader(csv_file)
-
-        for row in reader:
-            cam = {'Camera Name': row[0], 'Area': row[1], 'IP Address': row[2], 'Location': row[3]}
-
-            all_cameras_cctv.append(cam)
-    return all_cameras_cctv
-
-
-def save_cams_file(broken_cams):
-    filename = date.today()
-    with open(f'CCTV-{filename}.txt', 'w') as file_object:
-        for cam in broken_cams:
-            for k, v in cam.items():
-                file_object.write(f' {k} : {v} ')
-            file_object.write('\n\n')
-
-def fill_camera_queue(all_cameras):
-    for cam in all_cameras:
-        for k, v in cam.items():
-            if 'IP Address' == k:
-                queue.put(v)
+def ping_camera(ip: str) -> tuple[bool, str]:
+    """Return (reachable, message), using a bounded timeout and optional retry."""
+    is_windows = platform.system().lower() == "windows"
+    command = ["ping", "-n", "1", ip] if is_windows else ["ping", "-c", "1", "-W", str(PING_TIMEOUT_SECONDS), ip]
+    for attempt in range(RETRIES + 1):
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=PING_TIMEOUT_SECONDS + 2,
+            )
+            if result.returncode == 0:
+                return True, "Reachable"
+        except subprocess.TimeoutExpired:
+            pass
+        except OSError as exc:
+            return False, f"Ping error: {exc}"
+    return False, "No response (after retry)" if RETRIES else "No response"
 
 
-def show_camera_details(cameras1, broken_cams):
-    duff_cameras = []
-
-    for broken in broken_cams:
-        for cam in cameras1:
-            for k, v in cam.items():
-                if 'IP Address' == k and v == broken:
-                    duff_cameras.append(cam)
-    return duff_cameras
+def check_camera(camera: dict[str, str]) -> dict[str, Any]:
+    reachable, message = ping_camera(camera["IP Address"])
+    return {**camera, "Status": "OK" if reachable else "FAILED", "Details": message}
 
 
-# worker function that pulls camera from queue and calls ping function
-def worker():
-    while not queue.empty():
-        camera = queue.get()
-        if not camera_ping(camera):
-            # print(f"Camera at {camera.rstrip()} Not Responding")
-            broken_cameras.append(camera)
+def write_reports(results: list[dict[str, Any]], output_dir: Path = BASE_DIR) -> tuple[Path, Path]:
+    timestamp = datetime.now()
+    stem = f"CCTV-{timestamp:%Y-%m-%d_%H-%M-%S}"
+    txt_path = output_dir / f"{stem}.txt"
+    csv_path = output_dir / f"{stem}.csv"
+    failed = [item for item in results if item["Status"] == "FAILED"]
+
+    # Keep the familiar plain-text report format for compatibility.
+    with txt_path.open("w", encoding="utf-8") as handle:
+        handle.write(f"CCTV connectivity report - {timestamp:%Y-%m-%d %H:%M:%S}\n")
+        handle.write(f"Checked: {len(results)} | Failed: {len(failed)}\n\n")
+        if not failed:
+            handle.write("No cameras failed the connectivity check.\n")
+        for camera in failed:
+            handle.write(" | ".join(f"{field}: {camera[field]}" for field in FIELDS))
+            handle.write(f" | Status: {camera['Status']} | {camera['Details']}\n\n")
+
+    with csv_path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=[*FIELDS, "Status", "Details", "Checked At"])
+        writer.writeheader()
+        for camera in results:
+            writer.writerow({**camera, "Checked At": timestamp.isoformat(timespec="seconds")})
+
+    return txt_path, csv_path
 
 
-# calls the function to fill the queue
-cameras = fill_camera_details()
-fill_camera_queue(cameras)
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Check CCTV camera IP connectivity.")
+    parser.add_argument("camera_list", nargs="?", default=DEFAULT_LIST,
+                        help="IP list filename inside cams/ (default: cameras.txt)")
+    parser.add_argument("--workers", type=int, default=MAX_WORKERS,
+                        help=f"Maximum concurrent checks (default: {MAX_WORKERS})")
+    parser.add_argument("--all", action="store_true",
+                        help="Check all cameras in camdetails.csv, ignoring the IP list")
+    args = parser.parse_args()
+
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+
+    try:
+        cameras = load_camera_details()
+        ip_filter = None if args.all else load_ip_filter(args.camera_list)
+    except (OSError, csv.Error) as exc:
+        logging.error("Could not load camera data: %s", exc)
+        return 1
+
+    if ip_filter is not None:
+        cameras = [camera for camera in cameras if camera["IP Address"] in ip_filter]
+    if not cameras:
+        logging.warning("No cameras selected. Check the camera list and CSV.")
+        return 0
+
+    print(f"Checking {len(cameras)} cameras with up to {args.workers} workers...")
+    results: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=min(args.workers, len(cameras))) as executor:
+        futures = {executor.submit(check_camera, camera): camera for camera in cameras}
+        for future in as_completed(futures):
+            camera = futures[future]
+            try:
+                result = future.result()
+            except Exception as exc:  # keep a failure from stopping the full scan
+                result = {**camera, "Status": "FAILED", "Details": f"Unexpected error: {exc}"}
+            results.append(result)
+            print(f"{result['Status']:6} {camera['IP Address']} - {camera['Camera Name']}")
+
+    results.sort(key=lambda item: item["IP Address"])
+    failed = sum(item["Status"] == "FAILED" for item in results)
+    try:
+        txt_report, csv_report = write_reports(results)
+    except OSError as exc:
+        logging.error("Could not write report: %s", exc)
+        return 1
+
+    print(f"Finished: {len(results)} checked, {failed} failed.")
+    print(f"Text report: {txt_report.name}")
+    print(f"CSV report:  {csv_report.name}")
+    return 0
 
 
-# fill_queue(camlist)
-
-
-# thread_list holds running threads so it can be tested for 0 when finished
-# this is internal function
-thread_list = []
-
-# sets the number of consecutive threads to run and assigns worker function as the threadable target
-for t in range(300):
-    thread = threading.Thread(target=worker)
-    thread_list.append(thread)
-
-# starts all available threads
-for thread in thread_list:
-    thread.start()
-
-# waits for all threads to finish before going to last print message
-for thread in thread_list:
-    thread.join()
-
-# prints out list of broken cameras at end
-# at the moment the worker function also prints a message
-
-save_cams_file(show_camera_details(cameras, broken_cameras))
-
-# print("Non responsive cameras are: ", broken_cameras)
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
+    raise SystemExit(main())
